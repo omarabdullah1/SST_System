@@ -28,4 +28,5 @@ target/
 # Ignore generated binaries and logs
 *.bin
 *.log
+espflash.exe
 
