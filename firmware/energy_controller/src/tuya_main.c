@@ -169,7 +169,7 @@ void user_main(void)
     /* Register before the cloud connection so OTA commands reach the platform. */
     tal_ota_register_cbs(&s_ota_cbs);
 
-    /* ---- Local hardware: SPI2, GPIOs, meter, actuators, FRAM, safety task ---- */
+    /* ---- Local hardware: SPI2, GPIOs, 3x ACS71020, actuators, safety task ---- */
     if (board_port_init() != 0) {
         PR_ERR("Board port init failed!");
     }

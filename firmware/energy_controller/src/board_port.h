@@ -15,21 +15,19 @@ extern "C" {
 #endif
 
 /**
- * @brief Configure SPI2 pinmux, software chip-select GPIOs (15/16) and
- *        actuator GPIOs (2/4/5) into their safe initial state (open / deselected).
+ * @brief Configure the shared SPI2 pinmux (MOSI=35, MISO=37, SCK=36),
+ *        the three meter chip-select GPIOs (38/45/46) and the actuator GPIOs
+ *        (triacs 6/7, relay SET/REST 5/4) into their safe initial state
+ *        (chip-selects deselected HIGH, outputs LOW = open).
  * @return 0 on success, negative on failure
  */
 int board_port_init(void);
 
 /**
- * @brief SPI bus interface bound to the FRAM chip-select (GPIO15).
+ * @brief SPI bus interface bound to one ACS71020 chip-select.
+ * @param channel 0..2 -> CS1 (GPIO38), CS2 (GPIO45), CS3 (GPIO46)
  */
-spi_bus_interface_t board_port_fram_spi(void);
-
-/**
- * @brief SPI bus interface bound to the meter chip-select (GPIO16).
- */
-spi_bus_interface_t board_port_meter_spi(void);
+spi_bus_interface_t board_port_meter_spi(uint8_t channel);
 
 /**
  * @brief GPIO interface controlling the given ESP32-S3 GPIO number.

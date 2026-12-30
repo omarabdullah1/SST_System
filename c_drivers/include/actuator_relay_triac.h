@@ -2,9 +2,8 @@
  * @file actuator_relay_triac.h
  * @brief Hardware-Agnostic Actuator Driver (Latching/Non-latching Relays & Triacs).
  *
- * Provides safe, deterministic actuation interfaces with built-in interlocks,
- * pulse timing, and zero-crossing phase synchronization hooks for high-speed
- * switching in industrial and medical safety devices.
+ * Provides safe, deterministic actuation interfaces with built-in interlocks
+ * and non-blocking pulse timing for dual-coil latching relays.
  */
 
 #ifndef ACTUATOR_RELAY_TRIAC_H
@@ -32,15 +31,18 @@ typedef enum {
 
 typedef struct {
     actuator_type_t  type;
-    gpio_interface_t pin_primary;   /**< Primary gate/coil drive pin */
-    gpio_interface_t pin_secondary; /**< Reset coil for latching relay, or unused */
+    gpio_interface_t pin_primary;   /**< Drive pin (static/triac) or SET coil (latching) */
+    gpio_interface_t pin_secondary; /**< RESET/REST coil for latching relay, or unused */
     uint32_t         pulse_width_ms;/**< Pulse duration for latching relay */
+    uint32_t         pulse_start_ms;/**< Timestamp when the active coil pulse started */
     bool             active_high;
+    bool             pulse_active;
+    bool             state_known;
     actuator_state_t current_state;
 } actuator_handle_t;
 
 /**
- * @brief Initialize an actuator instance
+ * @brief Initialize an actuator instance and force the safe OPEN pin levels.
  */
 bus_status_t actuator_init(actuator_handle_t *handle,
                            actuator_type_t type,
@@ -49,16 +51,29 @@ bus_status_t actuator_init(actuator_handle_t *handle,
                            bool active_high);
 
 /**
- * @brief Command actuator state (Closed/Open)
- * @note This call is non-blocking and strictly deterministic.
+ * @brief Command actuator state (Closed/Open). Non-blocking.
+ *
+ * For latching relays this starts a SET (primary) or REST (secondary) coil
+ * pulse that must be completed by actuator_tick(). Static/triac outputs are
+ * driven immediately.
+ *
+ * @param now_ms Monotonic timestamp in milliseconds
  */
-bus_status_t actuator_set_state(actuator_handle_t *handle, actuator_state_t state);
+bus_status_t actuator_set_state(actuator_handle_t *handle,
+                                actuator_state_t state,
+                                uint32_t now_ms);
 
 /**
- * @brief Emergency Cutoff (Trips actuator immediately to OPEN/safe state)
- * Guaranteed to execute within microseconds without bus delays.
+ * @brief Advance the non-blocking latching-relay pulse timer.
+ *        Must be called periodically (e.g. every safety tick) with now_ms.
  */
-void actuator_emergency_trip(actuator_handle_t *handle);
+void actuator_tick(actuator_handle_t *handle, uint32_t now_ms);
+
+/**
+ * @brief Emergency Cutoff (Trips actuator immediately to OPEN/safe state).
+ *        For latching relays this forces a REST coil pulse.
+ */
+void actuator_emergency_trip(actuator_handle_t *handle, uint32_t now_ms);
 
 /**
  * @brief Query current actuator state

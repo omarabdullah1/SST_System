@@ -1,11 +1,11 @@
 /**
  * @file safety_controller.c
- * @brief High-priority protection state machine and hardware owner.
+ * @brief High-priority 3-channel protection/actuation controller.
  *
  * Threading model:
- *   - Safety thread (THREAD_PRIO_0, 10 ms period) owns the ACS71020 sensor,
- *     FRAM and the three actuators. It never blocks on network or heap.
- *   - Cloud/DP thread posts commands through a TAL queue (depth 8).
+ *   - Safety thread (THREAD_PRIO_0, 10 ms period) owns the 3 ACS71020 meters
+ *     and the 3 output actuators. It never blocks on network or heap.
+ *   - Cloud/DP thread posts switch commands through a TAL queue (depth 8).
  *   - Telemetry thread reads snapshots through a short-lived TAL mutex.
  */
 
@@ -15,7 +15,6 @@
 #include "platform_config.h"
 
 #include "actuator_relay_triac.h"
-#include "fram_mb85rs64.h"
 #include "sensor_driver.h"
 
 #include "tal_api.h"
@@ -23,50 +22,33 @@
 #include <stddef.h>
 #include <string.h>
 
-/* ============================================================================
- * FRAM policy record layout
- * ============================================================================ */
-#define POLICY_FRAM_ADDR          0x0000U
-#define POLICY_RECORD_MAGIC       0x4543504CU /* "ECPL" */
-#define POLICY_RECORD_VERSION     1U
-
-typedef struct {
-    uint32_t magic;
-    uint16_t version;
-    uint16_t reserved;
-    float    v_nominal_rms;
-    float    max_voltage_rms;
-    float    min_stable_voltage_rms;
-    float    outage_voltage_rms;
-    float    max_fluctuation_dv;
-    uint32_t stability_window_ms;
-    float    max_current_rms;
-    uint32_t crc32; /* CRC-32 over all preceding bytes */
-} policy_record_t;
-
-/* ACS71020 scaling from the original firmware (platform_config / main_esp32) */
+/* ACS71020 scaling (030B3 variant: 30 A, 250 V full scale) */
 #define ACS_FULL_SCALE_VOLTAGE    250.0f
 #define ACS_FULL_SCALE_CURRENT    30.0f
 
-/* Retry ACS71020 probe at most once per second on failure */
-#define SENSOR_RETRY_INTERVAL_MS  1000U
-
 /* Safety thread loop timing */
 #define SAFETY_TICK_MS            ((uint32_t)SAFETY_TASK_TICK_MS)
+#define SAFETY_SENSOR_POLL_MS     50U    /* read all 3 meters every 50 ms */
+#define SAFETY_SENSOR_RETRY_MS    1000U  /* re-probe missing meters every 1 s */
+#define SAFETY_OC_RETRY_MS        5000U  /* auto-retry an over-current channel after 5 s */
 
 /* ============================================================================
  * State machine context (owned exclusively by the safety thread)
  * ============================================================================ */
 typedef struct {
-    safety_policy_t     policy;
-    uint64_t            loop_counter;
+    safety_policy_t policy;
+    uint64_t        loop_counter;
     safety_grid_state_t grid_state;
-    float               prev_v_rms;
-    uint32_t            stable_elapsed_ms;
-    uint64_t            last_timestamp_ms;
-    bool                desired_relay_closed;
-    bool                desired_aux_closed;
-    bool                hold_alert_sent_for_cycle;
+    float           prev_v_rms;
+    uint32_t        stable_elapsed_ms;
+    uint64_t        last_timestamp_ms;
+    uint64_t        last_sensor_poll_ms;
+    bool            desired_closed[SAFETY_CHANNEL_COUNT];
+    bool            oc_tripped[SAFETY_CHANNEL_COUNT];
+    uint32_t        oc_trip_ms[SAFETY_CHANNEL_COUNT];
+    bool            sensor_ok[SAFETY_CHANNEL_COUNT];
+    unified_sensor_telemetry_t tel[SAFETY_CHANNEL_COUNT];
+    bool            hold_alert_sent_for_cycle;
 } safety_ctx_t;
 
 /* ============================================================================
@@ -81,40 +63,13 @@ static safety_ctx_t   s_ctx;
 static safety_snapshot_t s_snapshot;      /* protected by s_snapshot_mutex */
 static safety_policy_t   s_policy_view;   /* protected by s_snapshot_mutex */
 
-static sensor_driver_handle_t s_sensor;
-static actuator_handle_t s_main_actuator;      /* GPIO2  main triac */
-static actuator_handle_t s_emergency_relay;    /* GPIO4  emergency/inverter relay */
-static actuator_handle_t s_aux_relay;          /* GPIO5  user auxiliary load relay */
-static fram_mb85rs64_handle_t s_fram;
-static bool           s_fram_ready = false;
-static uint64_t       s_last_sensor_probe_ms = 0U;
+static sensor_driver_handle_t s_sensors[SAFETY_CHANNEL_COUNT];
+static actuator_handle_t      s_actuators[SAFETY_CHANNEL_COUNT];
+static uint64_t               s_last_sensor_probe_ms = 0U;
 
 /* ============================================================================
- * Policy persistence helpers
+ * Policy helpers
  * ============================================================================ */
-static uint32_t policy_crc32(const uint8_t *data, size_t len)
-{
-    uint32_t crc = 0xFFFFFFFFU;
-    for (size_t i = 0U; i < len; i++) {
-        crc ^= (uint32_t)data[i];
-        for (uint32_t bit = 0U; bit < 8U; bit++) {
-            if ((crc & 1U) != 0U) {
-                crc = (crc >> 1) ^ 0xEDB88320U;
-            } else {
-                crc >>= 1;
-            }
-        }
-    }
-    return ~crc;
-}
-
-static bool policy_record_crc_valid(const policy_record_t *rec)
-{
-    uint32_t crc = policy_crc32((const uint8_t *)rec,
-                                offsetof(policy_record_t, crc32));
-    return crc == rec->crc32;
-}
-
 static bool policy_is_valid(const safety_policy_t *p)
 {
     if (p->v_nominal_rms <= 0.0f || p->max_current_rms <= 0.0f) {
@@ -147,84 +102,73 @@ void safety_policy_defaults(safety_policy_t *policy)
     policy->max_current_rms        = DEFAULT_I_OVER_TRIP_RMS;
 }
 
-static void policy_load(safety_policy_t *out)
-{
-    safety_policy_defaults(out);
-    if (!s_fram_ready) {
-        return;
-    }
-
-    policy_record_t rec;
-    if (fram_mb85rs64_read(&s_fram, POLICY_FRAM_ADDR, (uint8_t *)&rec,
-                           sizeof(rec)) != BUS_OK) {
-        return;
-    }
-    if (rec.magic != POLICY_RECORD_MAGIC ||
-        rec.version != POLICY_RECORD_VERSION ||
-        !policy_record_crc_valid(&rec)) {
-        return;
-    }
-
-    safety_policy_t loaded = {
-        .v_nominal_rms          = rec.v_nominal_rms,
-        .max_voltage_rms        = rec.max_voltage_rms,
-        .min_stable_voltage_rms = rec.min_stable_voltage_rms,
-        .outage_voltage_rms     = rec.outage_voltage_rms,
-        .max_fluctuation_dv     = rec.max_fluctuation_dv,
-        .stability_window_ms    = rec.stability_window_ms,
-        .max_current_rms        = rec.max_current_rms,
-    };
-    if (!policy_is_valid(&loaded)) {
-        return;
-    }
-    *out = loaded;
-}
-
-static void policy_save(const safety_policy_t *policy)
-{
-    if (!s_fram_ready) {
-        return;
-    }
-    policy_record_t rec;
-    memset(&rec, 0, sizeof(rec));
-    rec.magic                  = POLICY_RECORD_MAGIC;
-    rec.version                = POLICY_RECORD_VERSION;
-    rec.v_nominal_rms          = policy->v_nominal_rms;
-    rec.max_voltage_rms        = policy->max_voltage_rms;
-    rec.min_stable_voltage_rms = policy->min_stable_voltage_rms;
-    rec.outage_voltage_rms     = policy->outage_voltage_rms;
-    rec.max_fluctuation_dv     = policy->max_fluctuation_dv;
-    rec.stability_window_ms    = policy->stability_window_ms;
-    rec.max_current_rms        = policy->max_current_rms;
-    rec.crc32                  = policy_crc32((const uint8_t *)&rec,
-                                              offsetof(policy_record_t, crc32));
-    (void)fram_mb85rs64_write(&s_fram, POLICY_FRAM_ADDR, (const uint8_t *)&rec,
-                              sizeof(rec));
-}
-
 /* ============================================================================
  * Hardware helpers (safety thread context only)
  * ============================================================================ */
-static void apply_overcurrent_threshold(const safety_policy_t *policy)
+static void apply_overcurrent_threshold_ch(uint8_t ch, const safety_policy_t *policy)
 {
-    if (s_sensor.initialized && s_sensor.chip_type == SENSOR_CHIP_ACS71020) {
+    if (ch < SAFETY_CHANNEL_COUNT &&
+        s_sensors[ch].initialized &&
+        s_sensors[ch].chip_type == SENSOR_CHIP_ACS71020) {
         (void)acs71020_set_overcurrent_threshold(
-            &s_sensor.impl.acs71020, policy->max_current_rms);
+            &s_sensors[ch].impl.acs71020, policy->max_current_rms);
     }
 }
 
-static bus_status_t sensor_probe(void)
+static void apply_overcurrent_threshold_all(const safety_policy_t *policy)
 {
-    spi_bus_interface_t meter_bus = board_port_meter_spi();
-    acs71020_config_t acs_cfg = {
-        .full_scale_voltage  = ACS_FULL_SCALE_VOLTAGE,
-        .full_scale_current  = ACS_FULL_SCALE_CURRENT,
-        .v_offset_correction = 0.0f,
-        .i_offset_correction = 0.0f,
-        .v_gain_correction   = 1.0f,
-        .i_gain_correction   = 1.0f,
-    };
-    return sensor_driver_init_acs_spi(&s_sensor, &meter_bus, &acs_cfg);
+    for (uint8_t ch = 0U; ch < SAFETY_CHANNEL_COUNT; ch++) {
+        apply_overcurrent_threshold_ch(ch, policy);
+    }
+}
+
+/* Probe any meter that is not initialised yet. Returns number initialised. */
+static uint32_t sensor_probe_missing(void)
+{
+    uint32_t ok_count = 0U;
+    for (uint8_t ch = 0U; ch < SAFETY_CHANNEL_COUNT; ch++) {
+        if (!s_sensors[ch].initialized) {
+            spi_bus_interface_t meter_bus = board_port_meter_spi(ch);
+            acs71020_config_t acs_cfg = {
+                .full_scale_voltage  = ACS_FULL_SCALE_VOLTAGE,
+                .full_scale_current  = ACS_FULL_SCALE_CURRENT,
+                .v_offset_correction = 0.0f,
+                .i_offset_correction = 0.0f,
+                .v_gain_correction   = 1.0f,
+                .i_gain_correction   = 1.0f,
+            };
+            if (sensor_driver_init_acs_spi(&s_sensors[ch], &meter_bus,
+                                           &acs_cfg) == BUS_OK) {
+                apply_overcurrent_threshold_ch(ch, &s_ctx.policy);
+                PR_NOTICE("[SAFETY] ACS71020 ch%u initialized (CS%d)",
+                          (unsigned)(ch + 1U), (unsigned)(ch + 1U));
+            }
+        }
+        if (s_sensors[ch].initialized) {
+            ok_count++;
+        }
+    }
+    return ok_count;
+}
+
+static void poll_sensors(safety_ctx_t *ctx, uint64_t now_ms)
+{
+    if ((now_ms - ctx->last_sensor_poll_ms) < SAFETY_SENSOR_POLL_MS) {
+        return;
+    }
+    ctx->last_sensor_poll_ms = now_ms;
+
+    for (uint8_t ch = 0U; ch < SAFETY_CHANNEL_COUNT; ch++) {
+        unified_sensor_telemetry_t t;
+        if (s_sensors[ch].initialized &&
+            sensor_driver_read_telemetry(&s_sensors[ch], &t) == BUS_OK) {
+            ctx->tel[ch]       = t;
+            ctx->sensor_ok[ch] = true;
+        } else {
+            memset(&ctx->tel[ch], 0, sizeof(ctx->tel[ch]));
+            ctx->sensor_ok[ch] = false;
+        }
+    }
 }
 
 static void publish_snapshot(const safety_snapshot_t *snap)
@@ -238,107 +182,27 @@ static void publish_snapshot(const safety_snapshot_t *snap)
     }
 }
 
-static void raise_stability_alert(const char *reason)
-{
-    PR_WARN("[SAFETY] Grid stability alert: %s", reason);
-}
-
-static void fill_snapshot_from_telemetry(safety_snapshot_t *snap,
-                                         const safety_ctx_t *ctx,
-                                         uint64_t timestamp_ms,
-                                         const unified_sensor_telemetry_t *t,
-                                         bool fault_oc, bool fault_ov,
-                                         bool fault_uv)
-{
-    const safety_policy_t *policy = &ctx->policy;
-
-    memset(snap, 0, sizeof(*snap));
-    snap->timestamp_ms       = timestamp_ms;
-    snap->v_rms              = t->v_rms;
-    snap->i_rms              = t->i_rms;
-    snap->p_active           = t->p_active;
-    snap->p_apparent         = t->p_apparent;
-    snap->power_factor       = t->power_factor;
-    snap->main_actuator_state = actuator_get_state(&s_main_actuator);
-    snap->grid_state         = ctx->grid_state;
-    snap->fault_overcurrent  = fault_oc;
-    snap->fault_overvoltage  = fault_ov;
-    snap->fault_undervoltage = fault_uv;
-    snap->stability_holdoff_alert = (ctx->grid_state == SAFETY_GRID_HOLD_OFF);
-
-    if (ctx->grid_state == SAFETY_GRID_HOLD_OFF) {
-        if (policy->stability_window_ms > ctx->stable_elapsed_ms) {
-            snap->stability_remaining_ms =
-                policy->stability_window_ms - ctx->stable_elapsed_ms;
-        } else {
-            snap->stability_remaining_ms = 0U;
-        }
-    } else {
-        snap->stability_remaining_ms = 0U;
-    }
-
-    snap->desired_relay_closed = ctx->desired_relay_closed;
-    snap->desired_aux_closed   = ctx->desired_aux_closed;
-    snap->aux_relay_closed     = (actuator_get_state(&s_aux_relay) == ACTUATOR_STATE_CLOSED);
-}
-
 /* ============================================================================
  * Command processing
  * ============================================================================ */
 static void apply_command(safety_ctx_t *ctx, const safety_command_t *cmd)
 {
+    if (cmd == NULL) {
+        return;
+    }
     switch (cmd->type) {
-    case SAFETY_CMD_SET_RELAY:
-        ctx->desired_relay_closed = cmd->bool_value;
-        if (!ctx->desired_relay_closed) {
-            (void)actuator_set_state(&s_main_actuator, ACTUATOR_STATE_OPEN);
+    case SAFETY_CMD_SET_CHANNEL:
+        if (cmd->channel < SAFETY_CHANNEL_COUNT) {
+            ctx->desired_closed[cmd->channel] = cmd->bool_value;
         }
         break;
-
-    case SAFETY_CMD_SET_AUX_RELAY:
-        ctx->desired_aux_closed = cmd->bool_value;
-        if (!ctx->desired_aux_closed) {
-            (void)actuator_set_state(&s_aux_relay, ACTUATOR_STATE_OPEN);
-        }
-        break;
-
-    case SAFETY_CMD_EMERGENCY_TRIP:
-        ctx->desired_relay_closed = false;
-        ctx->grid_state           = SAFETY_GRID_FAULT;
-        ctx->stable_elapsed_ms    = 0U;
-        actuator_emergency_trip(&s_main_actuator);
-        (void)actuator_set_state(&s_aux_relay, ACTUATOR_STATE_OPEN);
-        break;
-
-    case SAFETY_CMD_CLEAR_FAULTS:
-        (void)sensor_driver_clear_faults(&s_sensor);
-        if (ctx->grid_state == SAFETY_GRID_FAULT) {
-            ctx->grid_state                 = SAFETY_GRID_HOLD_OFF;
-            ctx->stable_elapsed_ms          = 0U;
-            ctx->hold_alert_sent_for_cycle  = false;
-        }
-        break;
-
-    case SAFETY_CMD_UPDATE_POLICY:
-        if (policy_is_valid(&cmd->policy)) {
-            ctx->policy = cmd->policy;
-            apply_overcurrent_threshold(&ctx->policy);
-            policy_save(&ctx->policy);
-            if (s_snapshot_mutex != NULL &&
-                tal_mutex_lock(s_snapshot_mutex) == OPRT_OK) {
-                s_policy_view = ctx->policy;
-                (void)tal_mutex_unlock(s_snapshot_mutex);
-            }
-        }
-        break;
-
     default:
         break;
     }
 }
 
 /* ============================================================================
- * Deterministic state machine step (ported from Rust SafetyTaskContext::step)
+ * Deterministic state machine step
  * ============================================================================ */
 static void safety_step(safety_ctx_t *ctx, uint64_t timestamp_ms,
                         const safety_command_t *pending_cmd)
@@ -354,137 +218,149 @@ static void safety_step(safety_ctx_t *ctx, uint64_t timestamp_ms,
     ctx->last_timestamp_ms = timestamp_ms;
 
     /* 1. Commands from the cloud/DP handler */
-    if (pending_cmd != NULL) {
-        apply_command(ctx, pending_cmd);
-    }
+    apply_command(ctx, pending_cmd);
 
-    /* 2. Poll sensor; communication loss is a latched hard trip */
-    unified_sensor_telemetry_t telemetry;
-    if (!s_sensor.initialized ||
-        sensor_driver_read_telemetry(&s_sensor, &telemetry) != BUS_OK) {
-        ctx->grid_state        = SAFETY_GRID_FAULT;
-        ctx->stable_elapsed_ms = 0U;
-        actuator_emergency_trip(&s_main_actuator);
-        (void)actuator_set_state(&s_aux_relay, ACTUATOR_STATE_OPEN);
-        raise_stability_alert("sensor read failure");
+    /* 2. Poll all three meters (50 ms cadence) */
+    poll_sensors(ctx, timestamp_ms);
 
-        safety_snapshot_t snap;
-        unified_sensor_telemetry_t zero_tel;
-        memset(&zero_tel, 0, sizeof(zero_tel));
-        fill_snapshot_from_telemetry(&snap, ctx, timestamp_ms, &zero_tel,
-                                     false, false, false);
-        publish_snapshot(&snap);
-        return;
+    /* 3. Aggregate totals (voltage reference = max of valid channels) */
+    float v_ref = 0.0f;
+    float i_total = 0.0f;
+    float p_total = 0.0f;
+    bool  any_sensor_ok = false;
+    for (uint8_t ch = 0U; ch < SAFETY_CHANNEL_COUNT; ch++) {
+        if (ctx->sensor_ok[ch]) {
+            any_sensor_ok = true;
+            if (ctx->tel[ch].v_rms > v_ref) {
+                v_ref = ctx->tel[ch].v_rms;
+            }
+            if (ctx->tel[ch].i_rms > 0.0f) {
+                i_total += ctx->tel[ch].i_rms;
+            }
+            if (ctx->tel[ch].p_active > 0.0f) {
+                p_total += ctx->tel[ch].p_active;
+            }
+        }
     }
 
     const safety_policy_t *policy = &ctx->policy;
 
-    /* 3. Instantaneous protection faults (local always has priority) */
-    const bool fault_oc = telemetry.fault_overcurrent ||
-                          (telemetry.i_rms > policy->max_current_rms);
-    const bool fault_ov = telemetry.fault_overvoltage ||
-                          (telemetry.v_rms > policy->max_voltage_rms);
-    const bool is_outage = telemetry.v_rms < policy->outage_voltage_rms;
-    const bool is_undervoltage = !is_outage &&
-                                 (telemetry.v_rms < policy->min_stable_voltage_rms);
-    float dv = telemetry.v_rms - ctx->prev_v_rms;
+    /* 4. Per-channel over-current protection with automatic retry */
+    for (uint8_t ch = 0U; ch < SAFETY_CHANNEL_COUNT; ch++) {
+        const bool oc_now = ctx->sensor_ok[ch] &&
+                            (ctx->tel[ch].fault_overcurrent ||
+                             ctx->tel[ch].i_rms > policy->max_current_rms);
+        if (oc_now && !ctx->oc_tripped[ch]) {
+            ctx->oc_tripped[ch] = true;
+            ctx->oc_trip_ms[ch] = (uint32_t)timestamp_ms;
+            PR_WARN("[SAFETY] ch%u over-current (%.2f A), tripping",
+                    (unsigned)(ch + 1U), (double)ctx->tel[ch].i_rms);
+        } else if (ctx->oc_tripped[ch] &&
+                   (uint32_t)((uint32_t)timestamp_ms - ctx->oc_trip_ms[ch]) >=
+                       SAFETY_OC_RETRY_MS) {
+            (void)sensor_driver_clear_faults(&s_sensors[ch]);
+            ctx->oc_tripped[ch] = false;
+            PR_NOTICE("[SAFETY] ch%u over-current retry", (unsigned)(ch + 1U));
+        }
+    }
+
+    /* 5. Grid voltage classification (automatic recovery, no latched fault) */
+    const bool fault_ov = any_sensor_ok && (v_ref > policy->max_voltage_rms);
+    const bool is_outage = !any_sensor_ok ||
+                           (v_ref < policy->outage_voltage_rms);
+    const bool is_undervoltage = any_sensor_ok && !is_outage &&
+                                 (v_ref < policy->min_stable_voltage_rms);
+    float dv = v_ref - ctx->prev_v_rms;
     if (dv < 0.0f) {
         dv = -dv;
     }
     const bool is_fluctuating = (ctx->loop_counter > 1U) &&
                                 (dv > policy->max_fluctuation_dv);
-    ctx->prev_v_rms = telemetry.v_rms;
+    ctx->prev_v_rms = v_ref;
 
-    /* 4. Voltage stability & hold-off state machine */
-    if (fault_oc || fault_ov) {
-        ctx->grid_state        = SAFETY_GRID_FAULT;
-        ctx->stable_elapsed_ms = 0U;
-        actuator_emergency_trip(&s_main_actuator);
-        (void)actuator_set_state(&s_aux_relay, ACTUATOR_STATE_OPEN);
-    } else if (is_outage) {
-        /* Grid outage: main open, emergency/inverter relay closed */
-        if (ctx->grid_state != SAFETY_GRID_OUTAGE) {
-            ctx->hold_alert_sent_for_cycle = false;
-            raise_stability_alert("grid outage");
+    if (fault_ov || is_outage || is_undervoltage || is_fluctuating) {
+        const safety_grid_state_t new_state =
+            is_outage ? SAFETY_GRID_OUTAGE : SAFETY_GRID_HOLD_OFF;
+        if (ctx->grid_state != new_state) {
+            if (is_outage) {
+                PR_WARN("[SAFETY] Grid outage (Vref=%.1f V)", (double)v_ref);
+            } else if (fault_ov) {
+                PR_WARN("[SAFETY] Over-voltage (Vref=%.1f V), holding off",
+                        (double)v_ref);
+            } else if (is_undervoltage) {
+                PR_WARN("[SAFETY] Under-voltage (Vref=%.1f V), holding off",
+                        (double)v_ref);
+            } else {
+                PR_WARN("[SAFETY] Voltage fluctuation (dV=%.1f V), holding off",
+                        (double)dv);
+            }
         }
-        ctx->grid_state        = SAFETY_GRID_OUTAGE;
+        ctx->grid_state        = new_state;
         ctx->stable_elapsed_ms = 0U;
-        (void)actuator_set_state(&s_main_actuator, ACTUATOR_STATE_OPEN);
-        (void)actuator_set_state(&s_emergency_relay, ACTUATOR_STATE_CLOSED);
-        (void)actuator_set_state(&s_aux_relay, ACTUATOR_STATE_OPEN);
-    } else if (is_undervoltage || is_fluctuating) {
-        /* Grid present but unstable: reset stability timer and hold off */
-        if (ctx->grid_state != SAFETY_GRID_HOLD_OFF) {
-            ctx->hold_alert_sent_for_cycle = false;
-        }
-        ctx->grid_state        = SAFETY_GRID_HOLD_OFF;
-        ctx->stable_elapsed_ms = 0U;
-        (void)actuator_set_state(&s_main_actuator, ACTUATOR_STATE_OPEN);
-        (void)actuator_set_state(&s_aux_relay, ACTUATOR_STATE_OPEN);
-
-        if (!ctx->hold_alert_sent_for_cycle) {
-            ctx->hold_alert_sent_for_cycle = true;
-            raise_stability_alert("voltage unstable, holding activation");
-        }
+        ctx->hold_alert_sent_for_cycle = false;
+    } else if (ctx->grid_state == SAFETY_GRID_NORMAL) {
+        /* Stay normal while voltage remains inside the stable band */
     } else {
-        /* Voltage is inside the stable band without excessive steps */
-        switch (ctx->grid_state) {
-        case SAFETY_GRID_NORMAL:
-            /* Grid stable: honour requested states, release emergency relay */
-            (void)actuator_set_state(&s_emergency_relay, ACTUATOR_STATE_OPEN);
-            (void)actuator_set_state(
-                &s_aux_relay,
-                ctx->desired_aux_closed ? ACTUATOR_STATE_CLOSED : ACTUATOR_STATE_OPEN);
-            (void)actuator_set_state(
-                &s_main_actuator,
-                ctx->desired_relay_closed ? ACTUATOR_STATE_CLOSED : ACTUATOR_STATE_OPEN);
-            break;
-
-        case SAFETY_GRID_OUTAGE:
-        case SAFETY_GRID_HOLD_OFF: {
-            /* Transitioning back to grid: accumulate the stability window */
-            ctx->grid_state = SAFETY_GRID_HOLD_OFF;
-            if (ctx->stable_elapsed_ms <= (UINT32_MAX - dt_ms)) {
-                ctx->stable_elapsed_ms += dt_ms;
-            }
-            (void)actuator_set_state(&s_main_actuator, ACTUATOR_STATE_OPEN);
-            (void)actuator_set_state(&s_aux_relay, ACTUATOR_STATE_OPEN);
-
-            if (!ctx->hold_alert_sent_for_cycle) {
-                ctx->hold_alert_sent_for_cycle = true;
-                raise_stability_alert("stabilizing grid, holding activation");
-            }
-
-            if (ctx->stable_elapsed_ms >= policy->stability_window_ms) {
-                ctx->grid_state                = SAFETY_GRID_NORMAL;
-                ctx->hold_alert_sent_for_cycle = false;
-                (void)actuator_set_state(&s_emergency_relay, ACTUATOR_STATE_OPEN);
-                (void)actuator_set_state(
-                    &s_aux_relay,
-                    ctx->desired_aux_closed ? ACTUATOR_STATE_CLOSED : ACTUATOR_STATE_OPEN);
-                if (ctx->desired_relay_closed) {
-                    (void)actuator_set_state(&s_main_actuator, ACTUATOR_STATE_CLOSED);
-                }
-            }
-            break;
+        /* Voltage in-band: accumulate the stability window before enabling */
+        if (ctx->grid_state != SAFETY_GRID_HOLD_OFF) {
+            PR_NOTICE("[SAFETY] Grid voltage back in range, stabilizing");
         }
-
-        case SAFETY_GRID_FAULT:
-            /* Stay tripped until an explicit ClearFaults command */
-            actuator_emergency_trip(&s_main_actuator);
-            (void)actuator_set_state(&s_aux_relay, ACTUATOR_STATE_OPEN);
-            break;
-
-        default:
-            break;
+        ctx->grid_state = SAFETY_GRID_HOLD_OFF;
+        if (ctx->stable_elapsed_ms <= (UINT32_MAX - dt_ms)) {
+            ctx->stable_elapsed_ms += dt_ms;
+        }
+        if (ctx->stable_elapsed_ms >= policy->stability_window_ms) {
+            ctx->grid_state                = SAFETY_GRID_NORMAL;
+            ctx->hold_alert_sent_for_cycle = false;
+            PR_NOTICE("[SAFETY] Grid stable (Vref=%.1f V), outputs enabled",
+                      (double)v_ref);
+        } else if (!ctx->hold_alert_sent_for_cycle) {
+            ctx->hold_alert_sent_for_cycle = true;
+            PR_NOTICE("[SAFETY] Stabilizing grid, holding activation");
         }
     }
 
-    /* 5. Publish non-blocking-safe snapshot */
+    /* 6. Drive the 3 channel actuators */
+    const bool grid_allows = (ctx->grid_state == SAFETY_GRID_NORMAL);
+    for (uint8_t ch = 0U; ch < SAFETY_CHANNEL_COUNT; ch++) {
+        const bool allowed = grid_allows &&
+                             ctx->sensor_ok[ch] &&
+                             !ctx->oc_tripped[ch] &&
+                             ctx->desired_closed[ch];
+        const actuator_state_t target =
+            allowed ? ACTUATOR_STATE_CLOSED : ACTUATOR_STATE_OPEN;
+        (void)actuator_set_state(&s_actuators[ch], target,
+                                 (uint32_t)timestamp_ms);
+        actuator_tick(&s_actuators[ch], (uint32_t)timestamp_ms);
+    }
+
+    /* 7. Publish non-blocking-safe snapshot */
     safety_snapshot_t snap;
-    fill_snapshot_from_telemetry(&snap, ctx, timestamp_ms, &telemetry,
-                                 fault_oc, fault_ov,
-                                 is_undervoltage || is_outage);
+    memset(&snap, 0, sizeof(snap));
+    snap.timestamp_ms    = timestamp_ms;
+    snap.v_rms           = v_ref;
+    snap.i_rms           = i_total;
+    snap.p_active        = p_total;
+    snap.grid_state      = ctx->grid_state;
+    snap.fault_overcurrent  = false;
+    snap.fault_overvoltage  = fault_ov;
+    snap.fault_undervoltage = is_undervoltage || is_outage;
+    if (ctx->grid_state == SAFETY_GRID_HOLD_OFF) {
+        if (policy->stability_window_ms > ctx->stable_elapsed_ms) {
+            snap.stability_remaining_ms =
+                policy->stability_window_ms - ctx->stable_elapsed_ms;
+        }
+    }
+    for (uint8_t ch = 0U; ch < SAFETY_CHANNEL_COUNT; ch++) {
+        snap.channel_closed[ch] =
+            (actuator_get_state(&s_actuators[ch]) == ACTUATOR_STATE_CLOSED);
+        snap.channel_desired[ch]     = ctx->desired_closed[ch];
+        snap.channel_oc_tripped[ch]  = ctx->oc_tripped[ch];
+        snap.channel_sensor_ok[ch]   = ctx->sensor_ok[ch];
+        if (ctx->oc_tripped[ch]) {
+            snap.fault_overcurrent = true;
+        }
+    }
     publish_snapshot(&snap);
 }
 
@@ -501,13 +377,15 @@ static void safety_thread_entry(void *arg)
     for (;;) {
         const uint64_t now = tal_system_get_millisecond();
 
-        /* Opportunistic sensor re-probe if the meter was missing at boot */
-        if (!s_sensor.initialized &&
-            (now - s_last_sensor_probe_ms) >= SENSOR_RETRY_INTERVAL_MS) {
+        /* Opportunistic sensor re-probe if any meter was missing at boot */
+        if ((now - s_last_sensor_probe_ms) >= SAFETY_SENSOR_RETRY_MS) {
             s_last_sensor_probe_ms = now;
-            if (sensor_probe() == BUS_OK) {
-                PR_NOTICE("[SAFETY] ACS71020 detected on SPI2");
-                apply_overcurrent_threshold(&s_ctx.policy);
+            uint32_t ok = sensor_probe_missing();
+            if (ok == SAFETY_CHANNEL_COUNT) {
+                /* all good */
+            } else if (ok > 0U) {
+                PR_WARN("[SAFETY] %u/%u ACS71020 detected",
+                        (unsigned)ok, (unsigned)SAFETY_CHANNEL_COUNT);
             }
         }
 
@@ -525,7 +403,6 @@ static void safety_thread_entry(void *arg)
             }
             tal_system_sleep((uint32_t)wait_ms);
         } else if ((now_after - next_tick_ms) > 100U) {
-            /* Fell far behind (e.g. flash write): resynchronise the grid */
             next_tick_ms = now_after;
         }
     }
@@ -551,47 +428,52 @@ int safety_controller_init(void)
 
     /* Initial snapshot: hold-off, everything open */
     memset(&s_snapshot, 0, sizeof(s_snapshot));
-    s_snapshot.grid_state          = SAFETY_GRID_HOLD_OFF;
-    s_snapshot.main_actuator_state = ACTUATOR_STATE_OPEN;
+    s_snapshot.grid_state = SAFETY_GRID_HOLD_OFF;
 
     memset(&s_ctx, 0, sizeof(s_ctx));
     s_ctx.grid_state = SAFETY_GRID_HOLD_OFF;
-
-    /* FRAM policy load (failure is non-fatal: defaults are used) */
-    spi_bus_interface_t fram_bus = board_port_fram_spi();
-    if (fram_mb85rs64_init(&s_fram, &fram_bus) == BUS_OK) {
-        s_fram_ready = true;
-        PR_NOTICE("[SAFETY] MB85RS64 FRAM detected");
-    } else {
-        s_fram_ready = false;
-        PR_WARN("[SAFETY] MB85RS64 FRAM not detected, using default policy");
+    safety_policy_defaults(&s_ctx.policy);
+    if (!policy_is_valid(&s_ctx.policy)) {
+        PR_ERR("[SAFETY] Invalid default policy");
+        return -1;
     }
-    policy_load(&s_ctx.policy);
     s_policy_view = s_ctx.policy;
 
     /* Actuators: active-high drivers, initialised OPEN (safe) */
-    gpio_interface_t triac_gpio  = board_port_gpio((uint8_t)PIN_ACTUATOR_TRIAC);
-    gpio_interface_t emerg_gpio  = board_port_gpio((uint8_t)PIN_ACTUATOR_RELAY_MAIN);
-    gpio_interface_t aux_gpio    = board_port_gpio((uint8_t)PIN_ACTUATOR_RELAY_AUX);
+    gpio_interface_t triac1_gpio = board_port_gpio((uint8_t)PIN_ACTUATOR_TRIAC_1);
+    gpio_interface_t triac2_gpio = board_port_gpio((uint8_t)PIN_ACTUATOR_TRIAC_2);
+    gpio_interface_t relay_set_gpio  = board_port_gpio((uint8_t)PIN_ACTUATOR_RELAY_SET);
+    gpio_interface_t relay_rest_gpio = board_port_gpio((uint8_t)PIN_ACTUATOR_RELAY_REST);
 
-    if (actuator_init(&s_main_actuator, ACTUATOR_TYPE_TRIAC_FAST,
-                      &triac_gpio, NULL, true) != BUS_OK ||
-        actuator_init(&s_emergency_relay, ACTUATOR_TYPE_RELAY_STATIC,
-                      &emerg_gpio, NULL, true) != BUS_OK ||
-        actuator_init(&s_aux_relay, ACTUATOR_TYPE_RELAY_STATIC,
-                      &aux_gpio, NULL, true) != BUS_OK) {
+    if (actuator_init(&s_actuators[0], ACTUATOR_TYPE_TRIAC_FAST,
+                      &triac1_gpio, NULL, true) != BUS_OK ||
+        actuator_init(&s_actuators[1], ACTUATOR_TYPE_TRIAC_FAST,
+                      &triac2_gpio, NULL, true) != BUS_OK ||
+        actuator_init(&s_actuators[2], ACTUATOR_TYPE_RELAY_LATCHING,
+                      &relay_set_gpio, &relay_rest_gpio, true) != BUS_OK) {
         PR_ERR("[SAFETY] Actuator init failed");
         return -1;
     }
 
-    /* Meter: keep running even if initial probe fails (fail-safe trip and
-     * retry from the safety loop). */
+    /* Ensure the latching relay starts in a known OPEN state (REST pulse) */
+    const uint32_t now_ms = (uint32_t)tal_system_get_millisecond();
+    for (uint8_t ch = 0U; ch < SAFETY_CHANNEL_COUNT; ch++) {
+        (void)actuator_set_state(&s_actuators[ch], ACTUATOR_STATE_OPEN, now_ms);
+        actuator_tick(&s_actuators[ch], now_ms);
+    }
+    PR_NOTICE("[SAFETY] 3 channels: CH1=TRIAC1(GPIO%u) CH2=TRIAC2(GPIO%u) "
+              "CH3=RELAY(SET=%u,REST=%u)",
+              (unsigned)PIN_ACTUATOR_TRIAC_1, (unsigned)PIN_ACTUATOR_TRIAC_2,
+              (unsigned)PIN_ACTUATOR_RELAY_SET, (unsigned)PIN_ACTUATOR_RELAY_REST);
+
+    /* Meters: probe all 3; missing ones are retried in the safety loop */
     s_last_sensor_probe_ms = tal_system_get_millisecond();
-    if (sensor_probe() == BUS_OK) {
-        PR_NOTICE("[SAFETY] ACS71020 Power Metering IC initialized on SPI2");
-        apply_overcurrent_threshold(&s_ctx.policy);
+    uint32_t ok = sensor_probe_missing();
+    if (ok == SAFETY_CHANNEL_COUNT) {
+        PR_NOTICE("[SAFETY] All 3 ACS71020 Power Metering ICs initialized on SPI2");
     } else {
-        PR_WARN("[SAFETY] ACS71020 not detected at boot, will retry");
+        PR_WARN("[SAFETY] %u/%u ACS71020 detected at boot, will retry",
+                (unsigned)ok, (unsigned)SAFETY_CHANNEL_COUNT);
     }
 
     s_initialized = true;
@@ -599,6 +481,7 @@ int safety_controller_init(void)
               s_ctx.policy.min_stable_voltage_rms, s_ctx.policy.max_voltage_rms,
               s_ctx.policy.outage_voltage_rms, s_ctx.policy.max_fluctuation_dv,
               (unsigned)s_ctx.policy.stability_window_ms, s_ctx.policy.max_current_rms);
+    apply_overcurrent_threshold_all(&s_ctx.policy);
     return 0;
 }
 

@@ -18,20 +18,35 @@ extern "C" {
 #endif
 
 /* ============================================================================
- * 1. ESP32 Hardware Pin Mapping
+ * 1. ESP32-S3 Hardware Pin Mapping (Smart Home V1.0 board)
+ *
+ * Shared SPI bus (3x ACS71020, software chip-selects):
+ *   MOSI=GPIO35, SCK=GPIO36, MISO=GPIO37
+ *   CS1=GPIO38 (U8), CS2=GPIO45 (U9), CS3=GPIO46 (U10)
+ *
+ * Outputs (active high, LOW = open / safe):
+ *   Channel 1: TRIAC_1  (GPIO6, VOM160RT -> BTA316B)
+ *   Channel 2: TRIAC_2  (GPIO7, VOM160RT -> BTA316B)
+ *   Channel 3: latching relay ADW1205HLW (2-coil, SET=GPIO5, REST=GPIO4)
+ *
+ * Inputs:
+ *   ZCD = GPIO8 (zero-cross detector, unused: outputs are on/off only)
  * ============================================================================ */
-#define PIN_SPI_SCK             14U
-#define PIN_SPI_MOSI            13U
-#define PIN_SPI_MISO            12U
-#define PIN_CS_FRAM             15U
-#define PIN_CS_METER            16U
+#define PIN_SPI_SCK             36U
+#define PIN_SPI_MOSI            35U
+#define PIN_SPI_MISO            37U
+#define PIN_CS_METER_1          38U   /* U8 ACS71020, channel 1 */
+#define PIN_CS_METER_2          45U   /* U9 ACS71020, channel 2 */
+#define PIN_CS_METER_3          46U   /* U10 ACS71020, channel 3 */
 
-#define PIN_I2C_SDA             21U
-#define PIN_I2C_SCL             22U
+#define PIN_ACTUATOR_TRIAC_1    6U    /* Channel 1 triac (active high) */
+#define PIN_ACTUATOR_TRIAC_2    7U    /* Channel 2 triac (active high) */
+#define PIN_ACTUATOR_RELAY_SET  5U    /* Channel 3 latching relay SET coil */
+#define PIN_ACTUATOR_RELAY_REST 4U    /* Channel 3 latching relay REST coil */
+#define PIN_ZCD_INPUT           8U    /* Zero-cross detector (unused) */
 
-#define PIN_ACTUATOR_TRIAC      2U   /* Fast cut-off Triac / Primary Emergency Output */
-#define PIN_ACTUATOR_RELAY_MAIN 4U   /* Main Grid Relay / Inverter Interlock */
-#define PIN_ACTUATOR_RELAY_AUX  5U   /* Auxiliary Load Relay */
+#define BOARD_NUM_CHANNELS      3U
+#define ACTUATOR_RELAY_PULSE_MS 50U   /* ADW1205HLW set/reset pulse (>=30 ms) */
 
 /* ============================================================================
  * 2. Task Timing & Scheduling Constants (Embassy Async Domains)
