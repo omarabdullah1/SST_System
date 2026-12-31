@@ -1,133 +1,131 @@
-# Industrial Power Monitor (ESP32 Bare-Metal IoT Firmware)
+# ESP32-S3 Smart Energy Strip — Firmware Repository
 
-A production-ready, zero-allocation (`no_std`), bare-metal Rust firmware for an ESP32-based **Industrial Power Monitor** device. 
+This repository contains **two firmware implementations** for the ESP32-S3
+3-channel energy strip / Smart Home V1.0 board, kept in separate folders:
 
-The firmware implements a two-stage operational lifecycle: **SoftAP Provisioning (Stage 1)** and **Station Mode & MQTT Loop (Stage 2)**, integrating with an MQTT broker using the SenML format for telemetry and control.
-
----
-
-## 🚀 Key Features
-- **Zero-Allocation Rust (`no_std`):** Runs directly on bare metal using `esp-hal` and `esp-radio`, optimized for maximum memory efficiency and reliability.
-- **Robust TCP/IP Stack:** Leverages `smoltcp` for manual socket management and TCP connection lifecycle handling.
-- **Dynamic SoftAP Provisioning:** Generates an on-board SVG QR code of the MAC address and hosts a local HTTP server to receive Wi-Fi and MQTT credentials.
-- **Persistent Storage:** Saves encrypted/serialized credentials to ESP32 Flash memory (`0x3F_0000`) with magic header validation.
-- **MQTT Telemetry (SenML):** Periodically publishes raw JSON arrays of sensor data (relays, temperature, and current) conforming to the SenML standard.
-- **Flexible MQTT Command Parser:** Subscribes to command messages, supporting both numeric (`v`) and string (`vs` like `"ON"`/`"OFF"`) inputs.
+| Folder | Firmware | Status | Connectivity |
+|--------|----------|--------|--------------|
+| [`tuya/`](tuya/README.md) | ESP32-S3 C firmware built on **TuyaOpen** | **Active / current** | Tuya IoT Platform + Smart Life app |
+| [`old_firmware/`](old_firmware/README.md) | ESP32 bare-metal Rust (`no_std` + Embassy) | Legacy / reference only | SoftAP provisioning + Magistrala MQTT + ESP-NOW/Wi-Fi P2P |
 
 ---
 
-## 🛠️ Architecture & Lifecycle
+## 📁 `tuya/` — TuyaOpen firmware (current)
 
-The device operates in two distinct stages:
+The production firmware for the **Smart Home V1.0** 3-channel board.
 
-```mermaid
-graph TD
-    A[Bootloader] --> B{Flash Credentials?}
-    B -- No --> C[Stage 1: SoftAP Provisioning]
-    B -- Yes --> D[Stage 2: Station Mode & MQTT]
-    C -->|POST /provision_config| E[Save to Flash]
-    E -->|Software Reset| A
-    D -->|TCP Port 1883| F[MQTT Broker Connection]
-    F -->|Subscribe| G[Control Topic]
-    F -->|Publish| H[Telemetry Topic]
+- 3 channels: channel 1 & 2 are **BTA316B triacs** (via VOM160RT), channel 3 is
+  an **ADW1205HLW dual-coil latching relay**.
+- 3× **ACS71020** power meters (U8/U9/U10) on a shared SPI2 bus.
+- Local automatic protection: grid voltage window / outage / fluctuation,
+  per-channel over-current trip with auto-retry; outputs are forced open when
+  protection is not satisfied.
+- Controlled from the **Smart Life / Tuya** app through standard DPs:
+  `switch_1` (DP1), `switch_2` (DP2), `switch_3` (DP3), `cur_current` (DP18),
+  `cur_power` (DP19), `cur_voltage` (DP20).
+
+```
+tuya/
+├── README.md                 Full documentation (architecture, pin map, DPs, setup, build)
+├── energy_controller/        TuyaOpen application (CMakeLists.txt, app_default.config, src/)
+├── c_drivers/                Portable C drivers (ACS71020, actuators, bus interfaces)
+└── scripts/
+    ├── setup_tuyaopen.ps1    Clone TuyaOpen into third_party/TuyaOpen and sync app + drivers
+    └── build.ps1             Build / flash / monitor via tos.py
 ```
 
-### Stage 1: SoftAP Provisioning Mode
-If no credentials are saved in the flash memory, the device enters provisioning mode:
-1. Spins up a Wi-Fi Access Point (SSID: `IOT_DEVICE`, open security).
-2. Runs an HTTP Server on `192.168.4.1:80`.
-3. Serving a `GET /` request displays an HTML page containing the device MAC address and an SVG QR code containing the MAC.
-4. Accepts a `POST /provision_config` request containing the provisioning payload:
-   ```json
-   {
-     "wifi_ssid": "Your_SSID",
-     "wifi_password": "Your_Password",
-     "domain_id": "YOUR_TENANT_ID_UUID",
-     "server_ip": "196.221.205.100",
-     "client_id": "YOUR_DEVICE_ID_UUID",
-     "client_secret": "YOUR_DEVICE_KEY_SHARED_SECRET",
-     "channel_id": "YOUR_CHANNEL_ID_UUID",
-     "telemetry_topic": "m/{TENANT_ID}/c/{CHANNEL_ID}/telemetry",
-     "control_topic": "m/{TENANT_ID}/c/{CHANNEL_ID}/control"
-   }
-   ```
-5. Writes the configuration into Flash storage at offset `0x3F_0000` with the magic header `0xCAFE_B0B2` and triggers a software reset.
+### Compile & upload (Windows PowerShell, from the repository root)
 
-### Stage 2: Station Mode & MQTT Operation
-Once configured, the device boots directly into Station mode:
-1. Connects to the provisioned Wi-Fi network.
-2. Connects to the MQTT Broker via plain TCP (`server_ip:1883`).
-3. Authenticates with:
-   - **Client ID:** `{DEVICE_ID}_SUB`
-   - **Username:** `DEVICE_ID` (maps to `client_id`)
-   - **Password:** `DEVICE_KEY` (maps to `client_secret`)
-4. Enters a non-blocking MQTT loop to publish telemetry and process control commands.
+Prerequisites: Git, PowerShell 5.1+, internet access. TuyaOpen's `export.ps1`
+bootstraps `uv`, Python 3.12 and the ESP-IDF toolchain automatically on first run.
+Credentials (`TUYA_PRODUCT_ID`, `TUYA_OPENSDK_UUID`, `TUYA_OPENSDK_AUTHKEY`) go in
+`tuya/energy_controller/src/tuya_config_secrets.h` (git-ignored; copy from
+`.example`). See [`tuya/README.md`](tuya/README.md) for details.
 
----
+```powershell
+# 1. Clone TuyaOpen (once) and sync tuya/ app + drivers into it
+.\tuya\scripts\setup_tuyaopen.ps1
 
-## 📡 MQTT Interface Details
+# 2. Compile
+.\tuya\scripts\build.ps1
 
-### 1. Topics
-* **Publish Telemetry:** `m/{TENANT_ID}/c/{CHANNEL_ID}/telemetry`
-* **Subscribe Commands:** `m/{TENANT_ID}/c/{CHANNEL_ID}/control`
-
-### 2. Telemetry Payload Format (PUBLISH)
-The firmware publishes raw SenML JSON arrays containing dummy relay levels, temperature, and current readings:
-```json
-[
-  {"n": "relay1", "v": 1.0},
-  {"n": "relay2", "v": 0.0},
-  {"n": "relay3", "v": 0.0},
-  {"n": "temp1", "v": 24.50},
-  {"n": "current1", "v": 1.20}
-]
+# 3. Compile + flash + serial monitor (replace COM15 with your port)
+.\tuya\scripts\build.ps1 -Port COM15 -Flash -Monitor
 ```
 
-### 3. Command Payload Format (SUBSCRIBE)
-The command handler listens to the `/control` topic. The parser supports both numeric (`v`) and string (`vs`) formats:
+Manual equivalent inside the synced app:
 
-* **Numeric command (Brief/Standard compatible):**
-  ```json
-  [ { "n": "relay1", "v": 1.0 } ]
-  ```
-* **String command (Brief compatible):**
-  ```json
-  [ { "n": "cmd", "vs": "ON" } ]
-  ```
-  *(String options like `"ON"`, `"1"`, or `"true"` will set the relay high; any other values turn it off)*
+```powershell
+. .\third_party\TuyaOpen\export.ps1
+cd .\third_party\TuyaOpen\apps\tuya_cloud\energy_controller
+tos.py build
+tos.py flash -p COM15 -b 921600
+tos.py monitor -p COM15 -b 115200
+```
 
-#### Hardware Pin Mapping:
-- **`cmd`** or **`relay1`** maps to **GPIO 2** (On-board LED / Relay 1)
-- **`relay2`** maps to **GPIO 4** (Relay 2)
-- **`relay3`** maps to **GPIO 5** (Relay 3)
+Output binary: `third_party/TuyaOpen/apps/tuya_cloud/energy_controller/.build/bin/energy_controller_QIO_1.0.0.bin`
 
 ---
 
-## 🛠️ Build and Flashing Instructions
+## 📁 `old_firmware/` — legacy bare-metal Rust firmware (reference)
 
-### Prerequisites
-1. Install Rust toolchain:
-   ```bash
-   rustup toolchain install nightly
-   ```
-2. Install the ESP32 flashing tool `espflash`:
-   ```bash
-   cargo install espflash
-   ```
+A `no_std`, zero-allocation bare-metal Rust firmware (Embassy + `esp-hal`)
+from the original version of this repo (snapshot of commit `7597c1c`). It
+implements **SoftAP HTTP provisioning** (SSID `IOT_DEVICE`), **Magistrala MQTT**
+telemetry/commands in SenML format, and **ESP-NOW / Wi-Fi P2P** node clustering.
+It targets the older single-board pin map (GPIO2/4/5 relays) and is **not**
+compatible with the Tuya DP schema or the Smart Home V1.0 protection logic.
+Kept for reference only.
 
-### Compile
-Verify compilation in the local workspace:
-```bash
+```
+old_firmware/
+├── README.md                 Original firmware documentation + build/flash commands
+├── Cargo.toml / Cargo.lock   Rust workspace (default target xtensa-esp32s3-none-elf)
+├── .cargo/config.toml        Target + espflash runner configuration
+├── rust-toolchain.toml       "esp" Rust toolchain channel
+├── build.rs, src/            Rust application sources (bins, drivers, net, p2p, tasks)
+├── c_drivers/                Original C drivers snapshot used by the Rust build
+└── qrcodegen/                Vendored QR-code crate for the provisioning page
+```
+
+### Compile & upload (from the repository root)
+
+Prerequisites: Rust `esp` toolchain (`rustup toolchain install esp` / see
+`old_firmware/rust-toolchain.toml`) and `espflash` (`cargo install espflash`).
+
+```powershell
+cd .\old_firmware
+
+# Verify compilation
 cargo check --bin bare_metal_iot
-```
 
-Build the release binary:
-```bash
+# Build release binary
 cargo build --release --bin bare_metal_iot
+
+# Flash + monitor (ESP32-S3)
+espflash flash --chip esp32s3 --monitor target/xtensa-esp32s3-none-elf/release/bare_metal_iot
+
+# Or use the runner configured in .cargo/config.toml
+cargo run --release --bin bare_metal_iot
 ```
 
-### Flash to ESP32
-Ensure your ESP32 board is connected to your PC's USB port, then flash with:
-```bash
-espflash flash target/xtensa-esp32-none-elf/release/bare_metal_iot
+The default build target is `xtensa-esp32s3-none-elf` (`old_firmware/.cargo/config.toml`).
+See [`old_firmware/README.md`](old_firmware/README.md) for the full protocol and
+provisioning documentation.
+
+---
+
+## ⚠️ Switching between the two firmwares
+
+The two firmwares use **different partition tables and bootloaders**, so erase
+the whole flash before switching:
+
+```powershell
+esptool --chip esp32s3 --port COM15 erase_flash
 ```
+
+After erasing, the Tuya firmware must be re-paired in the Smart Life app, and
+the old firmware must be re-provisioned over `IOT_DEVICE` SoftAP.
+
+> `third_party/TuyaOpen/` is a local checkout created by
+> `tuya/scripts/setup_tuyaopen.ps1` and is ignored by git.
